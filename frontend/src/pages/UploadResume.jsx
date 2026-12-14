@@ -33,7 +33,7 @@ function UploadResume() {
   const [error, setError] = useState("");
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [retryStatus, setRetryStatus] = useState("");
-  const [popupBlocked, setPopupBlocked] = useState(false);
+  const [wakeAttempt, setWakeAttempt] = useState(1);
 
   // Server readiness status: "checking" | "ready" | "warming"
   const [parserStatus, setParserStatus] = useState("checking");
@@ -55,7 +55,6 @@ function UploadResume() {
       }
       if (res.ready) {
         setParserStatus("ready");
-        setPopupBlocked(false);
         if (intervalId) {
           clearInterval(intervalId);
           intervalId = null;
@@ -92,6 +91,9 @@ function UploadResume() {
     // Picking a file is a strong signal an upload is imminent — nudge the parser
     // awake again in case it spun back down since page load.
     warmUpBackend();
+    if (parserStatus !== "ready") {
+      setWakeAttempt((n) => n + 1);
+    }
   }
 
   function handleRemove() {
@@ -111,16 +113,11 @@ function UploadResume() {
     setElapsedSeconds(0);
     setRetryStatus("");
 
-    // If parser is still sleeping/warming, open its wake URL in a tab so Render
-    // boots it immediately just like opening the service link manually.
-    if (parserStatus !== "ready" && parserWakeUrl) {
-      const wakeTab = window.open(parserWakeUrl, "ai_resume_parser_wake");
-      if (wakeTab) {
-        wakeTab.opener = null;
-        setPopupBlocked(false);
-      } else {
-        setPopupBlocked(true);
-      }
+    // If parser is still sleeping/warming, trigger the wake URL in the hidden
+    // background frame and via fetch so the user stays on this exact page.
+    if (parserStatus !== "ready") {
+      warmUpBackend();
+      setWakeAttempt((n) => n + 1);
     }
 
     try {
@@ -151,6 +148,18 @@ function UploadResume() {
     <div className="app-page">
       <div className="app-glow" />
       <AppHeader />
+
+      {/* Load the parser wake URL silently in the background without leaving this page */}
+      {parserStatus !== "ready" && parserWakeUrl && (
+        <iframe
+          key={wakeAttempt}
+          src={parserWakeUrl}
+          title="Background parser wake-up"
+          aria-hidden="true"
+          tabIndex={-1}
+          className="upload__wake-frame"
+        />
+      )}
 
       <main className="app-page__main">
         <section className="upload container">
@@ -225,24 +234,9 @@ function UploadResume() {
                     style={{ width: `${progress}%` }}
                   />
                 </div>
-                {(elapsedSeconds > 6 || popupBlocked) && (
+                {elapsedSeconds > 6 && (
                   <p className="upload__cold-start-hint">
-                    {popupBlocked && parserWakeUrl ? (
-                      <>
-                        Popup blocked by browser.{" "}
-                        <a
-                          href={parserWakeUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="upload__wake-link"
-                        >
-                          Click here to wake parser ↗
-                        </a>{" "}
-                        while your resume finishes uploading.
-                      </>
-                    ) : (
-                      "Render free-tier instances sleep when idle. Your resume is being processed and will display automatically once booted!"
-                    )}
+                    Render free-tier instances sleep when idle. Your resume is being processed and will display automatically once booted!
                   </p>
                 )}
               </div>
