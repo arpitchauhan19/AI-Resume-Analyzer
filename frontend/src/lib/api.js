@@ -23,6 +23,31 @@ if (!configuredApiUrl && import.meta.env.PROD) {
 }
 
 const configuredParserUrl = import.meta.env.VITE_PARSER_URL?.trim();
+const DEFAULT_PARSER_URL = import.meta.env.PROD
+  ? "https://ai-resume-parser-fhdr.onrender.com"
+  : "http://localhost:8000";
+
+let resolvedParserUrl = (configuredParserUrl || DEFAULT_PARSER_URL).replace(
+  /\/+$/,
+  ""
+);
+
+function syncParserUrl(candidate) {
+  if (configuredParserUrl || typeof candidate !== "string") return;
+  const trimmed = candidate.trim().replace(/\/+$/, "");
+  if (trimmed) {
+    resolvedParserUrl = trimmed;
+  }
+}
+
+/**
+ * Public URL for waking the parser service in a browser tab.
+ *
+ * @returns {string}
+ */
+export function getParserWakeUrl() {
+  return `${resolvedParserUrl}/health`;
+}
 
 const api = axios.create({
   baseURL: configuredApiUrl || "http://localhost:5000",
@@ -31,42 +56,61 @@ const api = axios.create({
 /** Allow enough time for a cold Render backend to wake on the first probe. */
 const WARMUP_TIMEOUT_MS = 90000;
 
+function pingParserDirect(url) {
+  if (!url) return;
+  try {
+    fetch(url, { mode: "no-cors" }).catch(() => {});
+  } catch {
+    // Ignore network errors on background probe
+  }
+}
+
 /**
  * Silently warm up the backend and parser on app load.
  * Fire-and-forget — never blocks the UI and errors are ignored.
  *
  * 1. Pings the backend's /api/warmup (which triggers background parser wake).
- * 2. If VITE_PARSER_URL is set, also fires a direct browser request to the
- *    parser's /health endpoint. This triggers Render's cold-boot container
- *    directly from the browser, exactly like opening the URL in another tab.
+ * 2. Also fires a direct browser request to the parser's /health endpoint so
+ *    Render starts booting the container immediately from the client.
  */
 export function warmUpBackend() {
-  api.get("/api/warmup", { timeout: WARMUP_TIMEOUT_MS }).catch(() => {});
+  const initialWakeUrl = getParserWakeUrl();
+  pingParserDirect(initialWakeUrl);
 
-  if (configuredParserUrl) {
-    try {
-      fetch(`${configuredParserUrl}/health`, { mode: "no-cors" }).catch(() => {});
-    } catch {
-      // Ignore network errors on background probe
-    }
-  }
+  api
+    .get("/api/warmup", { timeout: WARMUP_TIMEOUT_MS })
+    .then((res) => {
+      const previousUrl = resolvedParserUrl;
+      syncParserUrl(res.data?.parserUrl);
+      if (resolvedParserUrl !== previousUrl && !res.data?.parserReady) {
+        pingParserDirect(getParserWakeUrl());
+      }
+    })
+    .catch(() => {});
 }
 
 /**
  * Quick, non-blocking check to determine if the parser is known to be ready.
  *
- * @returns {Promise<{ ok: boolean, ready: boolean, warmingUp: boolean }>}
+ * @returns {Promise<{ ok: boolean, ready: boolean, warmingUp: boolean, parserUrl: string }>}
  */
 export async function checkParserReadiness() {
   try {
     const res = await api.get("/api/warmup", { timeout: 10000 });
+    syncParserUrl(res.data?.parserUrl);
     return {
       ok: res.data?.status === "ok",
       ready: Boolean(res.data?.parserReady),
       warmingUp: Boolean(res.data?.warmingUp),
+      parserUrl: getParserWakeUrl(),
     };
   } catch {
-    return { ok: false, ready: false, warmingUp: false };
+    return {
+      ok: false,
+      ready: false,
+      warmingUp: false,
+      parserUrl: getParserWakeUrl(),
+    };
   }
 }
 

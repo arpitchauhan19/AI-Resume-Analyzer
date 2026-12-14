@@ -1,3 +1,4 @@
+const env = require("../config/env");
 const {
   waitForParserAwake,
   isParserLikelyAwake,
@@ -23,6 +24,7 @@ function warmUp(req, res) {
     status: "ok",
     parserReady,
     warmingUp,
+    parserUrl: env.parserServiceUrl,
   });
 
   if (warmingUp || parserReady) return;

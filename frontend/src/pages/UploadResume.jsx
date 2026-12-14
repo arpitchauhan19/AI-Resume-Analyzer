@@ -8,10 +8,10 @@ import SelectedFileCard from "../components/SelectedFileCard";
 import Button from "../components/Button";
 import { ArrowRightIcon, AlertIcon } from "../components/icons";
 import {
-  uploadResume,
   uploadResumeWithRetry,
   warmUpBackend,
   checkParserReadiness,
+  getParserWakeUrl,
   getErrorMessage,
 } from "../lib/api";
 
@@ -33,9 +33,11 @@ function UploadResume() {
   const [error, setError] = useState("");
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [retryStatus, setRetryStatus] = useState("");
+  const [popupBlocked, setPopupBlocked] = useState(false);
 
   // Server readiness status: "checking" | "ready" | "warming"
   const [parserStatus, setParserStatus] = useState("checking");
+  const [parserWakeUrl, setParserWakeUrl] = useState(() => getParserWakeUrl());
 
   // Start waking the (Render free-tier) parser as soon as the user lands on the
   // upload page, and poll readiness until it reports ready.
@@ -43,35 +45,38 @@ function UploadResume() {
     warmUpBackend();
 
     let isMounted = true;
+    let intervalId = null;
+
     async function pollStatus() {
       const res = await checkParserReadiness();
       if (!isMounted) return;
+      if (res.parserUrl) {
+        setParserWakeUrl(res.parserUrl);
+      }
       if (res.ready) {
         setParserStatus("ready");
+        setPopupBlocked(false);
+        if (intervalId) {
+          clearInterval(intervalId);
+          intervalId = null;
+        }
       } else {
         setParserStatus("warming");
       }
     }
 
     pollStatus();
-    const interval = setInterval(() => {
-      if (parserStatus !== "ready") {
-        pollStatus();
-      }
-    }, 5000);
+    intervalId = setInterval(pollStatus, 5000);
 
     return () => {
       isMounted = false;
-      clearInterval(interval);
+      if (intervalId) clearInterval(intervalId);
     };
-  }, [parserStatus]);
+  }, []);
 
   // Track upload / cold-start time while request is in flight
   useEffect(() => {
-    if (!uploading) {
-      setElapsedSeconds(0);
-      return;
-    }
+    if (!uploading) return;
     const timer = setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
     }, 1000);
@@ -82,6 +87,7 @@ function UploadResume() {
     setFile(selected);
     setError("");
     setProgress(0);
+    setElapsedSeconds(0);
     setRetryStatus("");
     // Picking a file is a strong signal an upload is imminent — nudge the parser
     // awake again in case it spun back down since page load.
@@ -92,6 +98,7 @@ function UploadResume() {
     setFile(null);
     setError("");
     setProgress(0);
+    setElapsedSeconds(0);
     setRetryStatus("");
   }
 
@@ -103,6 +110,18 @@ function UploadResume() {
     setProgress(0);
     setElapsedSeconds(0);
     setRetryStatus("");
+
+    // If parser is still sleeping/warming, open its wake URL in a tab so Render
+    // boots it immediately just like opening the service link manually.
+    if (parserStatus !== "ready" && parserWakeUrl) {
+      const wakeTab = window.open(parserWakeUrl, "ai_resume_parser_wake");
+      if (wakeTab) {
+        wakeTab.opener = null;
+        setPopupBlocked(false);
+      } else {
+        setPopupBlocked(true);
+      }
+    }
 
     try {
       const payload = await uploadResumeWithRetry(
@@ -123,6 +142,7 @@ function UploadResume() {
       setError(getErrorMessage(err));
       setUploading(false);
       setProgress(0);
+      setElapsedSeconds(0);
       setRetryStatus("");
     }
   }
@@ -155,6 +175,16 @@ function UploadResume() {
                   ? "AI Engine Online & Ready"
                   : "Waking up AI Engine (Render free tier cold start ~45s)..."}
               </span>
+              {parserWakeUrl && (
+                <a
+                  href={parserWakeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="upload__wake-link"
+                >
+                  {parserStatus === "ready" ? "Parser ↗" : "Wake Parser ↗"}
+                </a>
+              )}
             </div>
           </div>
 
@@ -195,9 +225,24 @@ function UploadResume() {
                     style={{ width: `${progress}%` }}
                   />
                 </div>
-                {elapsedSeconds > 6 && (
+                {(elapsedSeconds > 6 || popupBlocked) && (
                   <p className="upload__cold-start-hint">
-                    Render free-tier instances sleep when idle. Your resume is being processed and will display automatically once booted!
+                    {popupBlocked && parserWakeUrl ? (
+                      <>
+                        Popup blocked by browser.{" "}
+                        <a
+                          href={parserWakeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="upload__wake-link"
+                        >
+                          Click here to wake parser ↗
+                        </a>{" "}
+                        while your resume finishes uploading.
+                      </>
+                    ) : (
+                      "Render free-tier instances sleep when idle. Your resume is being processed and will display automatically once booted!"
+                    )}
                   </p>
                 )}
               </div>

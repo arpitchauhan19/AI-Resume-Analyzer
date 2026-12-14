@@ -277,6 +277,8 @@
 .upload__server-status {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
   margin-top: 14px;
   padding: 6px 14px;
@@ -288,6 +290,31 @@
   color: var(--text-muted);
   box-shadow: var(--shadow-sm);
   transition: all 0.3s ease;
+}
+
+.upload__wake-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--brand-600);
+  background: color-mix(in srgb, var(--brand-500) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--brand-500) 30%, transparent);
+  text-decoration: none;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.upload__wake-link:hover {
+  background: color-mix(in srgb, var(--brand-500) 20%, transparent);
+  border-color: var(--brand-500);
+}
+
+.upload__wake-link:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--ring);
 }
 
 .upload__status-dot {
