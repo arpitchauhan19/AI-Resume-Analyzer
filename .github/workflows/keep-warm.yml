@@ -20,15 +20,25 @@ jobs:
           PARSER_URL: ${{ vars.PARSER_URL || 'https://ai-resume-parser-fhdr.onrender.com' }}
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://ai-resume-backend-m3tv.onrender.com' }}
         run: |
-          set -euo pipefail
-
           ping() {
-            name="$1"; url="$2"
+            local name="$1"
+            local url="$2"
+            local code
+
             echo "::group::Pinging $name -> $url"
-            curl -sS -L --fail \
-              --retry 5 --retry-delay 15 --retry-all-errors \
-              --connect-timeout 20 --max-time 150 \
-              "$url" -o /dev/null -w "  $name -> HTTP %{http_code} in %{time_total}s\n"
+            code=$(curl -sS -L --connect-timeout 20 --max-time 120 \
+              -o /dev/null -w "%{http_code}" "$url" || echo "000")
+            echo "  $name -> HTTP $code"
+
+            if [ "$code" = "429" ]; then
+              echo "::warning::$name rate-limited by Render edge (HTTP 429); skipping retry."
+            elif [ "$code" = "502" ] || [ "$code" = "503" ] || [ "$code" = "504" ] || [ "$code" = "000" ]; then
+              echo "  $name still waking up (HTTP $code), retrying once in 20s..."
+              sleep 20
+              code=$(curl -sS -L --connect-timeout 20 --max-time 120 \
+                -o /dev/null -w "%{http_code}" "$url" || echo "000")
+              echo "  $name retry -> HTTP $code"
+            fi
             echo "::endgroup::"
           }
 
