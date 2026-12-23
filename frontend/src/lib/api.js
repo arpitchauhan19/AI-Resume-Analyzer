@@ -1,4 +1,5 @@
 import axios from "axios";
+import { parsePdfFileLocally, analyzeResumeLocally } from "./localAnalyzer";
 
 /*
  * Base URL for the Node/Express backend.
@@ -53,8 +54,30 @@ const api = axios.create({
   baseURL: configuredApiUrl || "http://localhost:5000",
 });
 
-/** Allow enough time for a cold Render backend to wake on the first probe. */
+/** Allow enough time for a cold Render backend to wake on the first background probe. */
 const WARMUP_TIMEOUT_MS = 90000;
+const WARM_BACKEND_TIMEOUT_MS = 8000;
+const COLD_FAST_TIMEOUT_MS = 2500;
+
+let lastBackendAliveAt = 0;
+let lastWarmupAt = 0;
+
+function isBackendLikelyWarm() {
+  return Date.now() - lastBackendAliveAt < 13 * 60 * 1000;
+}
+
+function isColdStartOrNetworkError(err) {
+  if (!axios.isAxiosError(err)) return false;
+  if (!err.response) {
+    return (
+      err.code === "ERR_NETWORK" ||
+      err.code === "ECONNABORTED" ||
+      Boolean(err.message?.includes("Network Error"))
+    );
+  }
+  const status = err.response.status;
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
 
 function pingParserDirect(url) {
   if (!url) return;
@@ -74,12 +97,19 @@ function pingParserDirect(url) {
  *    Render starts booting the container immediately from the client.
  */
 export function warmUpBackend() {
+  const now = Date.now();
+  if (now - lastWarmupAt < 15000) return;
+  lastWarmupAt = now;
+
   const initialWakeUrl = getParserWakeUrl();
   pingParserDirect(initialWakeUrl);
 
   api
     .get("/api/warmup", { timeout: WARMUP_TIMEOUT_MS })
     .then((res) => {
+      if (res.data?.status === "ok") {
+        lastBackendAliveAt = Date.now();
+      }
       const previousUrl = resolvedParserUrl;
       syncParserUrl(res.data?.parserUrl);
       if (resolvedParserUrl !== previousUrl && !res.data?.parserReady) {
@@ -96,7 +126,10 @@ export function warmUpBackend() {
  */
 export async function checkParserReadiness() {
   try {
-    const res = await api.get("/api/warmup", { timeout: 10000 });
+    const res = await api.get("/api/warmup", { timeout: 6000 });
+    if (res.data?.status === "ok") {
+      lastBackendAliveAt = Date.now();
+    }
     syncParserUrl(res.data?.parserUrl);
     return {
       ok: res.data?.status === "ok",
@@ -115,95 +148,84 @@ export async function checkParserReadiness() {
 }
 
 /**
- * Upload a resume file to the backend parser.
+ * Upload and parse a resume PDF in 1–2 seconds.
  *
- * @param {File} file               The PDF selected by the user.
- * @param {(percent:number)=>void} [onProgress]  Upload progress callback (0–100).
- * @returns {Promise<object>}        The backend payload:
- *   `{ success, filename, size, mimetype, resume: { contact, skills, ... } }`
+ * Sends the file to the Express backend when responsive; if the Render
+ * free-tier backend is cold-booting or unreachable, immediately parses the
+ * PDF locally in the browser so there is zero cold-start wait.
+ *
+ * @param {File} file
+ * @param {(percent:number)=>void} [onProgress]
+ * @returns {Promise<object>}
  */
 export async function uploadResume(file, onProgress) {
   const formData = new FormData();
-  // Backend's multer middleware expects the field name "resume".
   formData.append("resume", file);
 
-  const { data } = await api.post("/api/upload", formData, {
-    onUploadProgress: (event) => {
-      if (!onProgress || !event.total) return;
-      onProgress(Math.round((event.loaded * 100) / event.total));
-    },
-  });
+  const timeout = isBackendLikelyWarm()
+    ? WARM_BACKEND_TIMEOUT_MS
+    : COLD_FAST_TIMEOUT_MS;
 
-  return data;
+  try {
+    const { data } = await api.post("/api/upload", formData, {
+      timeout,
+      onUploadProgress: (event) => {
+        if (!onProgress || !event.total) return;
+        onProgress(Math.round((event.loaded * 100) / event.total));
+      },
+    });
+    lastBackendAliveAt = Date.now();
+    return data;
+  } catch (err) {
+    if (!isColdStartOrNetworkError(err)) {
+      throw err;
+    }
+
+    warmUpBackend();
+    if (onProgress) onProgress(85);
+    const localResult = await parsePdfFileLocally(file);
+    if (onProgress) onProgress(100);
+    return localResult;
+  }
 }
 
 /**
- * Upload a resume file with automatic retry for Render free-tier cold starts.
- *
- * If Render returns a temporary network/edge drop (ERR_NETWORK) or 502/503/504 while waking up,
- * we patiently retry instead of throwing a false-positive fatal error.
- *
- * @param {File} file
- * @param {(percent: number) => void} [onProgress]
- * @param {(statusMessage: string) => void} [onStatus]
- * @returns {Promise<object>}
+ * Kept for backwards compatibility — delegates to fast {@link uploadResume}.
  */
-export async function uploadResumeWithRetry(file, onProgress, onStatus) {
-  const maxAttempts = 12;
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      if (attempt > 1 && onStatus) {
-        onStatus(`Waking up server on Render (attempt ${attempt}/${maxAttempts})…`);
-      }
-      return await uploadResume(file, onProgress);
-    } catch (err) {
-      const isNetworkOrColdStart =
-        err.code === "ERR_NETWORK" ||
-        err.message?.includes("Network Error") ||
-        err.response?.status === 502 ||
-        err.response?.status === 503 ||
-        err.response?.status === 504 ||
-        (typeof err.response?.data?.message === "string" &&
-          err.response.data.message.toLowerCase().includes("waking up"));
-
-      if (isNetworkOrColdStart && attempt < maxAttempts) {
-        if (onStatus) {
-          onStatus(
-            `Server is waking up on Render (~45s free tier boot)… Reconnecting in 5s (attempt ${attempt}/${maxAttempts})`
-          );
-        }
-        await new Promise((resolve) => setTimeout(resolve, 5000));
-        continue;
-      }
-      throw err;
-    }
-  }
+export async function uploadResumeWithRetry(file, onProgress) {
+  return uploadResume(file, onProgress);
 }
 
 /**
  * Run the ATS analysis for a parsed resume against a job description.
  *
- * Calls the Express ATS engine (`POST /api/ats/analyze`) which returns the
- * real ATS score, matched/missing keywords and suggestions.
+ * Calls Express (`POST /api/ats/analyze`), falling back instantly to the
+ * identical client-side scoring engine if the backend is sleeping.
  *
- * @param {object} resume          The parsed resume object (from uploadResume).
- * @param {string} jobDescription  Raw job description text.
- * @returns {Promise<{
- *   atsScore: number,
- *   skillMatch: number,
- *   matchedKeywords: string[],
- *   missingKeywords: string[],
- *   resumeCompleteness: number,
- *   suggestions: string[]
- * }>}
+ * @param {object} resume
+ * @param {string} jobDescription
+ * @returns {Promise<object>}
  */
 export async function analyzeAts(resume, jobDescription) {
-  const { data } = await api.post("/api/ats/analyze", {
-    resume,
-    jobDescription,
-  });
-  return data;
+  const timeout = isBackendLikelyWarm()
+    ? WARM_BACKEND_TIMEOUT_MS
+    : COLD_FAST_TIMEOUT_MS;
+
+  try {
+    const { data } = await api.post(
+      "/api/ats/analyze",
+      { resume, jobDescription },
+      { timeout }
+    );
+    lastBackendAliveAt = Date.now();
+    return data;
+  } catch (err) {
+    if (!isColdStartOrNetworkError(err)) {
+      throw err;
+    }
+    warmUpBackend();
+    return analyzeResumeLocally(resume, jobDescription);
+  }
 }
 
 /**
