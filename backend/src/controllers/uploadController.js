@@ -27,6 +27,7 @@ async function uploadResume(req, res, next) {
       filename,
       size,
       mimetype,
+      parserSource: parsed.parserSource || "python",
       // The parser wraps the result in `{ success, filename, data }`; expose
       // the structured resume under `resume` (fall back to the raw payload).
       resume: parsed.data ?? parsed,

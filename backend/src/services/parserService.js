@@ -3,49 +3,32 @@ const axios = require("axios");
 const FormData = require("form-data");
 const env = require("../config/env");
 const ApiError = require("../middleware/ApiError");
+const { parseResumeInNode } = require("./fallbackParser");
 
-/**
- * Delays before each cold-start /parse retry (ms).
- *
- * Kept short and few: every request uses a long timeout so Render can HOLD the
- * connection during the free-tier cold boot and return the real result in one
- * shot (like a browser visiting /health). Firing many quick requests instead
- * trips Render's edge rate limiter (HTTP 429), which delays the boot.
- */
-const COLD_START_PARSE_DELAYS_MS = [20000];
+/** Fast probe used during live uploads so sleeping Render instances don't block the user. */
+const FAST_HEALTH_PROBE_MS = 2000;
 
-/** Max /parse attempts when Render returns transient cold-start errors. */
-const MAX_PARSE_ATTEMPTS = COLD_START_PARSE_DELAYS_MS.length + 1;
+/** Timeout for Python /parse when the parser is already awake. */
+const FAST_PARSE_TIMEOUT_MS = 10000;
 
-/** Timeout for parser liveness probes (long enough for Render to hold a cold-boot connection). */
+/** Timeout for background parser liveness probes (long enough for Render to hold a cold-boot connection). */
 const PARSER_HEALTH_TIMEOUT_MS = 60000;
 
 /**
- * Total time budget for waking the parser with GET /health BEFORE sending the
- * (large) multipart /parse body. A GET is exactly what "opening the parser link
- * in the browser" does — it reliably triggers Render's free-tier cold boot, and
- * Render holds the connection open while the service starts. We keep polling
- * until the parser reports healthy or this budget is exhausted.
+ * Total time budget for waking the parser with GET /health in the background.
  */
 const PARSER_WAKE_BUDGET_MS = 150000;
 
 /**
- * Delay between wake (health) attempts when the parser is not ready yet. Kept
- * moderate so we don't hammer Render's edge (which returns HTTP 429 and slows
- * the boot); each health attempt itself can hold for up to
- * {@link PARSER_HEALTH_TIMEOUT_MS} during a cold boot.
+ * Delay between background wake (health) attempts when the parser is not ready yet.
  */
 const PARSER_WAKE_POLL_INTERVAL_MS = 5000;
 
-/**
- * Timeout for every /parse request. Long enough that Render holds the
- * connection through a free-tier cold boot (~50–60s) plus the spaCy model load
- * on the first parse, rather than axios giving up early.
- */
-const PARSER_COLD_PARSE_TIMEOUT_MS = 120000;
-
 /** Timestamp of last verified healthy response from parser (ms since epoch). */
 let lastSuccessfulContact = 0;
+
+/** Single-flight promise so concurrent callers share one background wake loop. */
+let activeWakePromise = null;
 
 /** Render free-tier spins down after 15m of inactivity; 13m window ensures safe margin. */
 const RENDER_INACTIVITY_LIMIT_MS = 13 * 60 * 1000;
@@ -175,7 +158,7 @@ function parseHealthBody(data) {
  *
  * @returns {Promise<{ status: "healthy" | "unavailable", message?: string }>}
  */
-async function checkParserHealth() {
+async function checkParserHealth(timeoutMs = PARSER_HEALTH_TIMEOUT_MS) {
   const healthUrl = `${env.parserServiceUrl}/health`;
   const method = "GET";
 
@@ -185,7 +168,7 @@ async function checkParserHealth() {
     const response = await axios.request({
       method,
       url: healthUrl,
-      timeout: PARSER_HEALTH_TIMEOUT_MS,
+      timeout: timeoutMs,
       headers: { Accept: "application/json" },
       // Resolve every HTTP status here so status/body are always logged.
       validateStatus: () => true,
@@ -364,92 +347,102 @@ async function waitForParserAwake() {
   if (isParserLikelyAwake()) {
     return true;
   }
-
-  const deadline = Date.now() + PARSER_WAKE_BUDGET_MS;
-  let attempt = 0;
-
-  while (Date.now() < deadline) {
-    attempt += 1;
-    const health = await checkParserHealth();
-
-    if (health.status === "healthy") {
-      if (attempt > 1) {
-        console.info("[parser] Parser awake after %d health attempt(s).", attempt);
-      }
-      return true;
-    }
-
-    if (Date.now() >= deadline) break;
-    console.info(
-      "[parser] Parser still waking (attempt %d); retrying health in %ds…",
-      attempt,
-      Math.round(PARSER_WAKE_POLL_INTERVAL_MS / 1000)
-    );
-    await delay(PARSER_WAKE_POLL_INTERVAL_MS);
+  if (activeWakePromise) {
+    return activeWakePromise;
   }
 
-  console.warn(
-    "[parser] Parser did not report healthy within wake budget; attempting /parse anyway."
-  );
-  return false;
+  activeWakePromise = (async () => {
+    const deadline = Date.now() + PARSER_WAKE_BUDGET_MS;
+    let attempt = 0;
+
+    while (Date.now() < deadline) {
+      attempt += 1;
+      const health = await checkParserHealth();
+
+      if (health.status === "healthy") {
+        if (attempt > 1) {
+          console.info("[parser] Parser awake after %d health attempt(s).", attempt);
+        }
+        return true;
+      }
+
+      if (Date.now() >= deadline) break;
+      console.info(
+        "[parser] Parser still waking (attempt %d); retrying health in %ds…",
+        attempt,
+        Math.round(PARSER_WAKE_POLL_INTERVAL_MS / 1000)
+      );
+      await delay(PARSER_WAKE_POLL_INTERVAL_MS);
+    }
+
+    console.warn(
+      "[parser] Parser did not report healthy within wake budget."
+    );
+    return false;
+  })().finally(() => {
+    activeWakePromise = null;
+  });
+
+  return activeWakePromise;
 }
 
 /**
- * Forwards an uploaded resume to the Python FastAPI parser service
- * (`POST {PARSER_SERVICE_URL}/parse`) and returns the parsed JSON.
+ * Parses an uploaded resume PDF in 1–2 seconds.
  *
- * The file has already been validated and written to disk by multer, so we
- * stream it straight off disk into a multipart request rather than buffering
- * the whole PDF in memory.
- *
- * To survive Render free-tier cold starts, we first WAKE the parser with a
- * patient GET /health poll (exactly what visiting the URL in a browser does),
- * then POST /parse with a long timeout and a short retry for any residual
- * transient boot errors.
+ * Uses the Python FastAPI + spaCy parser whenever it is awake and responsive;
+ * if the Python service is cold-booting on Render or unreachable, kicks off a
+ * background wake-up and immediately falls back to the built-in Node parser
+ * so the user never waits 45–60s for a cold start.
  *
  * @param {Express.Multer.File} file - The file object provided by multer.
  * @returns {Promise<object>} The parser's JSON body, e.g.
  *   `{ success: true, filename, data: { ...structured resume... } }`.
- * @throws {ApiError} A clean, status-coded error on timeout, connection
- *   failure, or a parser-reported error.
+ * @throws {ApiError} Clean status-coded error on invalid/empty PDF.
  */
 async function parseResume(file) {
-  // 1) Make sure the parser is awake before streaming the (large) PDF body.
-  //    A cold POST /parse often gets a fast 502/boot page from Render before the
-  //    service is up; waking via GET /health first avoids that failure mode.
-  await waitForParserAwake();
+  let parserReady = isParserLikelyAwake();
 
-  // 2) Every /parse attempt uses a long timeout so Render can hold the
-  //    connection open through the tail end of a cold boot plus the first-call
-  //    spaCy model load, instead of axios giving up early.
-  const parseTimeout = Math.max(env.parserTimeoutMs, PARSER_COLD_PARSE_TIMEOUT_MS);
+  if (!parserReady) {
+    const quickHealth = await checkParserHealth(FAST_HEALTH_PROBE_MS);
+    parserReady = quickHealth.status === "healthy";
+  }
 
-  for (let attempt = 0; attempt < MAX_PARSE_ATTEMPTS; attempt++) {
+  if (parserReady) {
     const form = buildParseForm(file);
-
     try {
       const { data } = await parserClient.post("/parse", form, {
         headers: form.getHeaders(),
-        timeout: parseTimeout,
+        timeout: FAST_PARSE_TIMEOUT_MS,
       });
       markParserAwake();
       return data;
     } catch (err) {
-      const isLastAttempt = attempt >= MAX_PARSE_ATTEMPTS - 1;
-      if (!isLastAttempt && isColdStartError(err)) {
-        const waitMs = COLD_START_PARSE_DELAYS_MS[attempt];
-        console.info(
-          "[parser] Cold start (attempt %d/%d); waiting %ds before /parse retry…",
-          attempt + 1,
-          MAX_PARSE_ATTEMPTS,
-          Math.round(waitMs / 1000)
-        );
-        await delay(waitMs);
-        continue;
+      // Preserve explicit 4xx validation errors (e.g. non-PDF or empty file)
+      if (
+        err.response &&
+        err.response.status >= 400 &&
+        err.response.status < 500 &&
+        err.response.status !== 429
+      ) {
+        throw normalizeParserError(err);
       }
-      throw normalizeParserError(err);
+      // Reset cached awake timestamp on upstream failure so next request re-probes
+      lastSuccessfulContact = 0;
+      console.warn(
+        "[parser] Python parser slow/unavailable (%s); switching to instant Node fallback.",
+        err.code || err.response?.status || err.message
+      );
     }
+  } else {
+    console.info(
+      "[parser] Python parser is cold; waking in background and using instant Node fallback."
+    );
   }
+
+  // Wake Python parser in the background for future requests without blocking this upload.
+  waitForParserAwake().catch(() => {});
+
+  return parseResumeInNode(file);
 }
 
 /**

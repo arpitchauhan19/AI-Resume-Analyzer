@@ -80,7 +80,7 @@ EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 PHONE_RE = re.compile(
     r"(?:(?:\+|00)\d{1,3}[\s.\-]?)?"      # optional country code
     r"(?:\(\d{1,4}\)[\s.\-]?)?"            # optional area code in parens
-    r"\d{2,4}(?:[\s.\-]?\d{2,4}){1,4}"     # the main number groups
+    r"\d{2,5}(?:[\s.\-]?\d{2,6}){1,4}"     # the main number groups (supports 5+5 Indian mobile)
 )
 
 # Extracted sections we build structured output for. Each canonical key maps to
@@ -602,6 +602,8 @@ def _looks_like_tech_stack(text: str) -> bool:
     """True for a comma-separated skill list sitting under a project title."""
 
     if _TITLE_SEPARATOR_RE.search(text):
+        return False
+    if re.search(r"\[[\w\s,./#+-]+\]|\([\w\s,./#+-]+\)", text):
         return False
     chunks = [c.strip() for c in text.split(",") if c.strip()]
     if len(chunks) < 2:
