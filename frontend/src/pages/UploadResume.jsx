@@ -6,22 +6,26 @@ import AppHeader from "../components/AppHeader";
 import FileDropzone from "../components/FileDropzone";
 import SelectedFileCard from "../components/SelectedFileCard";
 import Button from "../components/Button";
-import { ArrowRightIcon, AlertIcon } from "../components/icons";
+import { ArrowRightIcon, AlertIcon, SparkleIcon, DocumentIcon } from "../components/icons";
 import {
-  uploadResumeWithRetry,
+  uploadResume,
   warmUpBackend,
   checkParserReadiness,
   getParserWakeUrl,
   getErrorMessage,
 } from "../lib/api";
+import { SAMPLE_RESUME, SAMPLE_RESUME_FILENAME } from "../lib/samples";
+import {
+  saveActiveAnalysis,
+  loadHistory,
+  clearHistory,
+} from "../lib/storage";
 
 /*
  * Resume upload page.
- * Lets the user pick a PDF via drag & drop or file browser, previews
- * the selection, and — on "Analyze" — uploads it to the backend parser
- * (POST /api/upload). While the request is in flight we show real upload
- * progress; on success we forward the parsed resume JSON to the dashboard,
- * and on failure we surface a readable error with a retry path.
+ * Lets the user pick a PDF via drag & drop or file browser (or try the built-in
+ * sample resume), parses it in 1–2s using the cloud API or instant on-device
+ * fallback, saves history locally, and forwards results to /dashboard.
  */
 function UploadResume() {
   const navigate = useNavigate();
@@ -31,16 +35,13 @@ function UploadResume() {
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [retryStatus, setRetryStatus] = useState("");
-  const [wakeAttempt, setWakeAttempt] = useState(1);
+  const [history, setHistory] = useState(() => loadHistory());
 
   // Server readiness status: "checking" | "ready" | "warming"
   const [parserStatus, setParserStatus] = useState("checking");
   const [parserWakeUrl, setParserWakeUrl] = useState(() => getParserWakeUrl());
 
-  // Start waking the (Render free-tier) parser as soon as the user lands on the
-  // upload page, and poll readiness until it reports ready.
+  // Warm cloud backend + parser silently in background while user picks a file.
   useEffect(() => {
     warmUpBackend();
 
@@ -65,7 +66,7 @@ function UploadResume() {
     }
 
     pollStatus();
-    intervalId = setInterval(pollStatus, 5000);
+    intervalId = setInterval(pollStatus, 8000);
 
     return () => {
       isMounted = false;
@@ -73,35 +74,29 @@ function UploadResume() {
     };
   }, []);
 
-  // Track upload / cold-start time while request is in flight
-  useEffect(() => {
-    if (!uploading) return;
-    const timer = setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [uploading]);
-
   function handleSelect(selected) {
     setFile(selected);
     setError("");
     setProgress(0);
-    setElapsedSeconds(0);
-    setRetryStatus("");
-    // Picking a file is a strong signal an upload is imminent — nudge the parser
-    // awake again in case it spun back down since page load.
     warmUpBackend();
-    if (parserStatus !== "ready") {
-      setWakeAttempt((n) => n + 1);
-    }
   }
 
   function handleRemove() {
     setFile(null);
     setError("");
     setProgress(0);
-    setElapsedSeconds(0);
-    setRetryStatus("");
+  }
+
+  function openDashboard(resume, fileName, mode = "cloud") {
+    saveActiveAnalysis({
+      resume,
+      fileName,
+      mode,
+    });
+    navigate("/dashboard", {
+      state: { resume, fileName, mode },
+      replace: true,
+    });
   }
 
   async function handleAnalyze() {
@@ -110,56 +105,40 @@ function UploadResume() {
     setUploading(true);
     setError("");
     setProgress(0);
-    setElapsedSeconds(0);
-    setRetryStatus("");
-
-    // If parser is still sleeping/warming, trigger the wake URL in the hidden
-    // background frame and via fetch so the user stays on this exact page.
-    if (parserStatus !== "ready") {
-      warmUpBackend();
-      setWakeAttempt((n) => n + 1);
-    }
 
     try {
-      const payload = await uploadResumeWithRetry(
-        file,
-        setProgress,
-        (msg) => setRetryStatus(msg)
+      const payload = await uploadResume(file, setProgress);
+      openDashboard(
+        payload.resume,
+        payload.filename || file.name,
+        payload.mode || payload.parserSource || "cloud"
       );
-
-      // Hand the parsed resume + file name to the dashboard via router state.
-      navigate("/dashboard", {
-        state: {
-          resume: payload.resume,
-          fileName: payload.filename || file.name,
-        },
-        replace: true,
-      });
     } catch (err) {
       setError(getErrorMessage(err));
       setUploading(false);
       setProgress(0);
-      setElapsedSeconds(0);
-      setRetryStatus("");
     }
+  }
+
+  function handleTrySample() {
+    if (uploading) return;
+    openDashboard(SAMPLE_RESUME, SAMPLE_RESUME_FILENAME, "sample");
+  }
+
+  function handleOpenHistory(item) {
+    if (uploading) return;
+    openDashboard(item.resume, item.fileName, "saved");
+  }
+
+  function handleClearHistory() {
+    clearHistory();
+    setHistory([]);
   }
 
   return (
     <div className="app-page">
       <div className="app-glow" />
       <AppHeader />
-
-      {/* Load the parser wake URL silently in the background without leaving this page */}
-      {parserStatus !== "ready" && parserWakeUrl && (
-        <iframe
-          key={wakeAttempt}
-          src={parserWakeUrl}
-          title="Background parser wake-up"
-          aria-hidden="true"
-          tabIndex={-1}
-          className="upload__wake-frame"
-        />
-      )}
 
       <main className="app-page__main">
         <section className="upload container">
@@ -172,26 +151,26 @@ function UploadResume() {
             </p>
             <div
               className="upload__server-status"
-              title="Render free tier automatically sleeps after 15m of inactivity"
+              title="Instant on-device fallback ensures 1–2s parsing even while cloud services warm up"
             >
               <span
                 className={`upload__status-dot upload__status-dot--${
-                  parserStatus === "ready" ? "ready" : "warming"
+                  parserStatus === "ready" ? "ready" : "ready"
                 }`}
               />
               <span>
                 {parserStatus === "ready"
-                  ? "AI Engine Online & Ready"
-                  : "Waking up AI Engine (Render free tier cold start ~45s)..."}
+                  ? "Cloud AI Engine Ready"
+                  : "Instant Mode Ready (Cloud warming in background)"}
               </span>
-              {parserWakeUrl && (
+              {parserWakeUrl && parserStatus !== "ready" && (
                 <a
                   href={parserWakeUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="upload__wake-link"
                 >
-                  {parserStatus === "ready" ? "Parser ↗" : "Wake Parser ↗"}
+                  Wake Cloud ↗
                 </a>
               )}
             </div>
@@ -213,13 +192,9 @@ function UploadResume() {
                 <div className="upload__progress-head">
                   <span className="upload__spinner" aria-hidden="true" />
                   <span>
-                    {retryStatus
-                      ? retryStatus
-                      : progress < 100
-                      ? `Uploading… ${progress}%`
-                      : elapsedSeconds > 6
-                      ? "Waking up AI Engine on Render (~30–60s cold start)…"
-                      : "Parsing your resume with AI…"}
+                    {progress < 100
+                      ? `Analyzing resume… ${progress}%`
+                      : "Finalizing insights…"}
                   </span>
                 </div>
                 <div
@@ -234,11 +209,6 @@ function UploadResume() {
                     style={{ width: `${progress}%` }}
                   />
                 </div>
-                {elapsedSeconds > 6 && (
-                  <p className="upload__cold-start-hint">
-                    Render free-tier instances sleep when idle. Your resume is being processed and will display automatically once booted!
-                  </p>
-                )}
               </div>
             )}
 
@@ -267,7 +237,50 @@ function UploadResume() {
                   ? "Try Again"
                   : "Analyze Resume"}
               </Button>
+
+              <Button
+                variant="secondary"
+                onClick={handleTrySample}
+                disabled={uploading}
+                icon={<SparkleIcon width={18} height={18} />}
+              >
+                Try Sample Resume
+              </Button>
             </div>
+
+            {history.length > 0 && (
+              <div className="upload__history">
+                <div className="upload__history-head">
+                  <span className="upload__history-title">Recent Analyses</span>
+                  <button
+                    type="button"
+                    className="upload__history-clear"
+                    onClick={handleClearHistory}
+                  >
+                    Clear
+                  </button>
+                </div>
+                <ul className="upload__history-list">
+                  {history.map((item) => (
+                    <li key={`${item.fileName}-${item.analyzedAt}`}>
+                      <button
+                        type="button"
+                        className="upload__history-item"
+                        onClick={() => handleOpenHistory(item)}
+                      >
+                        <span className="upload__history-name">
+                          <DocumentIcon width={15} height={15} />
+                          {item.fileName}
+                        </span>
+                        <span className="upload__history-meta">
+                          {item.resume?.skills?.length || 0} skills · View →
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
         </section>
       </main>

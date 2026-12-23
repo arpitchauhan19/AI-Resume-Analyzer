@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import "../styles/ui.css";
 import "../styles/Dashboard.css";
@@ -9,6 +9,8 @@ import Button from "../components/Button";
 import CircularScore from "../components/CircularScore";
 import ProgressBar from "../components/ProgressBar";
 import { analyzeAts, getErrorMessage } from "../lib/api";
+import { SAMPLE_JOB_DESCRIPTIONS } from "../lib/samples";
+import { loadActiveAnalysis, saveActiveAnalysis } from "../lib/storage";
 import {
   DocumentIcon,
   LayersIcon,
@@ -116,12 +118,62 @@ function KeywordTags({ keywords, missing = false }) {
   );
 }
 
+function buildMarkdownReport(resume, fileName, atsResult) {
+  const contact = resume.contact || {};
+  const lines = [
+    `# Resume Analysis Report`,
+    ``,
+    `**File:** ${fileName || "resume.pdf"}`,
+    `**Candidate:** ${contact.name || "Not found"} | ${contact.email || "Not found"} | ${contact.phone || "Not found"}`,
+    ``,
+    `## Extracted Summary`,
+    `- **Skills (${(resume.skills || []).length}):** ${(resume.skills || []).join(", ") || "None"}`,
+    `- **Experience (${(resume.experience || []).length}):**`,
+    ...(resume.experience || []).map((item) => `  - ${item}`),
+    `- **Projects (${(resume.projects || []).length}):**`,
+    ...(resume.projects || []).map((item) => `  - ${item}`),
+    `- **Education (${(resume.education || []).length}):**`,
+    ...(resume.education || []).map((item) => `  - ${item}`),
+  ];
+
+  if (atsResult) {
+    lines.push(
+      ``,
+      `## ATS Match Report`,
+      `- **ATS Score:** ${atsResult.atsScore}%`,
+      `- **Skill Match:** ${atsResult.skillMatch}%`,
+      `- **Resume Completeness:** ${atsResult.resumeCompleteness}%`,
+      `- **Matched Keywords:** ${(atsResult.matchedKeywords || []).join(", ") || "None"}`,
+      `- **Missing Keywords:** ${(atsResult.missingKeywords || []).join(", ") || "None"}`,
+      ``,
+      `### Suggestions`,
+      ...(atsResult.suggestions || []).map((s) => `- ${s}`)
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function downloadReport(resume, fileName, atsResult) {
+  const md = buildMarkdownReport(resume, fileName, atsResult);
+  const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const base = (fileName || "resume").replace(/\.pdf$/i, "");
+  a.href = url;
+  a.download = `${base}-ats-report.md`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 /*
- * ATS Match panel: lets the user paste a job description, sends the parsed
- * resume + JD to the Express ATS engine (POST /api/ats/analyze), and renders
+ * ATS Match panel: lets the user paste a job description (or pick a quick
+ * role preset), sends the parsed resume + JD to the ATS engine, and renders
  * the real score, keyword breakdown and suggestions.
  */
-function AtsMatch({ resume }) {
+function AtsMatch({ resume, onResultChange }) {
   const [jobDescription, setJobDescription] = useState("");
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -129,19 +181,32 @@ function AtsMatch({ resume }) {
 
   const canAnalyze = jobDescription.trim().length > 0 && !loading;
 
-  async function handleAnalyze() {
-    if (!canAnalyze) return;
+  async function runAnalysis(jdText) {
+    const trimmed = jdText.trim();
+    if (!trimmed || loading) return;
     setLoading(true);
     setError("");
     try {
-      const data = await analyzeAts(resume, jobDescription);
+      const data = await analyzeAts(resume, trimmed);
       setResult(data);
+      if (onResultChange) onResultChange(data);
     } catch (err) {
       setError(getErrorMessage(err));
       setResult(null);
+      if (onResultChange) onResultChange(null);
     } finally {
       setLoading(false);
     }
+  }
+
+  function handleAnalyze() {
+    if (!canAnalyze) return;
+    runAnalysis(jobDescription);
+  }
+
+  function handlePreset(presetText) {
+    setJobDescription(presetText);
+    runAnalysis(presetText);
   }
 
   return (
@@ -153,9 +218,22 @@ function AtsMatch({ resume }) {
         icon={<TargetIcon width={20} height={20} />}
       >
         <p className="ats-intro">
-          Paste a job description to score your resume against it and reveal the
-          keywords an ATS would look for.
+          Paste a job description (or try a sample role below) to score your
+          resume and reveal the keywords an ATS looks for.
         </p>
+        <div className="ats-presets" aria-label="Sample job descriptions">
+          {SAMPLE_JOB_DESCRIPTIONS.map((preset) => (
+            <button
+              key={preset.label}
+              type="button"
+              className="ats-preset-btn"
+              onClick={() => handlePreset(preset.text)}
+              disabled={loading}
+            >
+              Try: {preset.label}
+            </button>
+          ))}
+        </div>
         <textarea
           className="ats-textarea"
           rows={6}
@@ -255,12 +333,24 @@ function AtsMatch({ resume }) {
 
 function Dashboard() {
   const location = useLocation();
-  const resume = location.state?.resume;
-  const fileName = location.state?.fileName;
+  const [savedEntry] = useState(() => loadActiveAnalysis());
+  const resume = location.state?.resume || savedEntry?.resume;
+  const fileName = location.state?.fileName || savedEntry?.fileName;
+  const [atsResult, setAtsResult] = useState(null);
+
+  useEffect(() => {
+    if (location.state?.resume) {
+      saveActiveAnalysis({
+        resume: location.state.resume,
+        fileName: location.state.fileName,
+        mode: location.state.mode || "cloud",
+        analyzedAt: Date.now(),
+      });
+    }
+  }, [location.state]);
 
   /* ---------- Empty state ----------
-     Reached on a hard refresh or direct navigation, when no parsed resume
-     was handed over from the upload flow. */
+     Reached only when no resume has ever been analyzed in this browser. */
   if (!resume) {
     return (
       <div className="app-page">
@@ -316,14 +406,29 @@ function Dashboard() {
                 </span>
               )}
             </div>
-            <Button
-              as={Link}
-              to="/upload"
-              variant="secondary"
-              icon={<ArrowLeftIcon width={18} height={18} />}
-            >
-              Analyze another
-            </Button>
+            <div className="dashboard__head-actions">
+              <Button
+                variant="secondary"
+                onClick={() => downloadReport(resume, fileName, atsResult)}
+                icon={<DocumentIcon width={18} height={18} />}
+              >
+                Export Report
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => window.print()}
+              >
+                Print / PDF
+              </Button>
+              <Button
+                as={Link}
+                to="/upload"
+                variant="secondary"
+                icon={<ArrowLeftIcon width={18} height={18} />}
+              >
+                Analyze another
+              </Button>
+            </div>
           </div>
 
           {/* Summary stat cards — real counts from the parsed resume */}
@@ -357,7 +462,7 @@ function Dashboard() {
           {/* Main grid */}
           <div className="dashboard__grid">
             {/* ATS match: job description input + real score & keywords */}
-            <AtsMatch resume={resume} />
+            <AtsMatch resume={resume} onResultChange={setAtsResult} />
 
             {/* Contact details */}
             <Card
